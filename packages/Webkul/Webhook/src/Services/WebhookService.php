@@ -137,7 +137,11 @@ class WebhookService
 
         foreach (array_chunk($values, $this->batchChunkSize()) as $chunk) {
             $lastResponse = $this->sendBatch(
-                $this->productRepository->findWhereIn($field, $chunk),
+                $this->productRepository->findWhereIn($field, $chunk)->loadMissing([
+                    'super_attributes',
+                    'parent.super_attributes',
+                    'parent.parent.super_attributes',
+                ]),
                 $computeChanges,
                 $event,
                 $skipIfNoChanges,
@@ -370,6 +374,13 @@ class WebhookService
         }
     }
 
+    /**
+     * Build the payload entry of one product.
+     *
+     * `parent` is the SKU directly above the product, as in the API. A variant also carries
+     * `root_parent`, the configurable at the top of its chain, which differs from `parent` under
+     * a variant group, and `super_attributes`, the codes that tell its options from other values.
+     */
     protected function normalizeWebhookData(Product $product, array $productChanges = []): array
     {
         $sku = $product->sku ?? ($product['sku'] ?? null);
@@ -380,8 +391,19 @@ class WebhookService
             'status'  => (bool) ($product->status ?? ($product['status'])),
             'sku'     => $sku,
             'type'    => $type,
+            'parent'  => $product->parent?->sku,
             'changes' => $productChanges,
         ];
+
+        $root = $this->rootProduct($product);
+
+        if ($product->parent) {
+            $normalized['root_parent'] = $root->sku;
+        }
+
+        if ($root->type === ProductType::Configurable->value) {
+            $normalized['super_attributes'] = $root->super_attributes->pluck('code')->all();
+        }
 
         if ($type === ProductType::Configurable->value) {
             $normalized['variants'] = $product->variants->map(fn ($variant): array => [
@@ -391,6 +413,20 @@ class WebhookService
         }
 
         return $normalized;
+    }
+
+    /**
+     * The product at the top of the given product's parent chain, or the product itself.
+     */
+    private function rootProduct(Product $product): Product
+    {
+        $depth = 0;
+
+        while ($product->parent && $depth++ < 10) {
+            $product = $product->parent;
+        }
+
+        return $product;
     }
 
     private function normalizeResponseForLog($response): mixed
@@ -410,6 +446,28 @@ class WebhookService
         }
 
         return $response;
+    }
+
+    /**
+     * The diff a product.created webhook should report for a product.
+     *
+     * A variant stores only the values it owns (axis options, sku) and inherits the rest
+     * from its ancestors at read time, so its added values are its resolved values: the
+     * parent's common attributes reach consumers along with the variant's own.
+     */
+    public function getCreatedProductChangesForWebhook(Product $product): array
+    {
+        $changes = $this->getProductChangesForWebhook($product);
+
+        if ($changes === [] || empty($product->parent_id)) {
+            return $changes;
+        }
+
+        $resolvedValues = ProductComparer::compareValues('[]', json_encode($product->resolvedValues()))['added'];
+
+        $changes['added'] = array_merge($changes['added'] ?? [], $resolvedValues);
+
+        return $changes;
     }
 
     /**

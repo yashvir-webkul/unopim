@@ -46,7 +46,7 @@ class Product
             return;
         }
 
-        $changes = $this->webhookService->getProductChangesForWebhook($product);
+        $changes = $this->webhookService->getCreatedProductChangesForWebhook($product);
 
         if ($changes === []) {
             return;
